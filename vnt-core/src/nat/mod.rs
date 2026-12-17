@@ -13,7 +13,7 @@ pub(crate) mod subnet_packet;
 
 pub use subnet_mapping::{SubnetMapping, SubnetMappingTable, advertised_subnets};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NetInput {
     pub net: Ipv4Net,
     pub target_ip: Ipv4Addr,

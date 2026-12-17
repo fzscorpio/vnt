@@ -2715,6 +2715,7 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
         tunnel_port: cfg.tunnel_port,
         event_script: cfg.event_script,
         managed: None,
+        bypass_cn: Default::default(),
     })
 }
 

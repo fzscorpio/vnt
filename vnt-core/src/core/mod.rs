@@ -1,5 +1,10 @@
 use crate::api::VntApi;
-use crate::context::config::{Config, DeviceMode};
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "tvos"),
+    allow(unused_imports)
+)]
+use crate::bypass_cn::{BypassData, has_default_input, load_bypass_data, plan_routes};
+use crate::context::config::{BypassCnConfig, Config, DeviceMode};
 use crate::context::{AppState, NetworkAddr, NetworkRoute, SharedNetworkAddr};
 use crate::crypto::PacketCrypto;
 use crate::enhanced_tunnel::inbound::EnhancedInbound;
@@ -32,11 +37,13 @@ use crate::tunnel_core::server::connection_manager::{
     register_with_first_available, server_addresses,
 };
 use crate::tunnel_core::server::rpc::ServerRPC;
+use crate::tunnel_core::server::transport::config::{ProtocolAddress, ProtocolType};
 use crate::utils::task_control::TaskGroup;
 use anyhow::{Context, bail};
 use ipnet::Ipv4Net;
 use parking_lot::Mutex;
 use rand::RngExt;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Arc;
 pub mod change_runtime;
 mod ip_update;
@@ -144,6 +151,18 @@ pub struct NetworkManager {
     /// 无限重连。该锁在实例创建时获取，随实例销毁释放。
     #[allow(dead_code)]
     instance_lock: std::sync::Arc<crate::utils::instance_lock::InstanceLock>,
+    /// 绕过大陆数据（创建实例时加载；未启用/不生效时为 None）
+    #[cfg_attr(
+        any(target_os = "android", target_os = "ios", target_os = "tvos"),
+        allow(dead_code)
+    )]
+    bypass_data: Option<Arc<BypassData>>,
+    /// 服务端 IP 排除段缓存：(服务端地址快照, 排除段)，地址变化时重算
+    #[cfg_attr(
+        any(target_os = "android", target_os = "ios", target_os = "tvos"),
+        allow(dead_code)
+    )]
+    bypass_server_exclusions: Mutex<Option<(Vec<ProtocolAddress>, Vec<Ipv4Net>)>>,
 }
 
 pub type NetworkInstance = NetworkManager;
@@ -212,20 +231,23 @@ impl NetworkManager {
         app_state.nat_info.set_on_change(move || backoff.cap_all());
         config.normalize()?;
         config.check()?;
+        // 绕过大陆：启用且为全流量模式时提前加载数据文件，缺失/解析失败
+        // 直接启动失败，避免用户以为分流生效其实没有；未启用、无网卡或
+        // 无默认规则时不读文件、行为不变。
+        let bypass_data = load_bypass_data_if_needed(&config)?;
         // 抢单实例锁要早于任何建网/注册动作：抢不到说明本机已有客户端在为
         // 同一网络注册，继续下去只会与服务端互相替换会话。
-        let instance_lock = match crate::utils::instance_lock::InstanceLock::acquire(
-            &config.network_code,
-        ) {
-            Ok(lock) => lock,
-            // 保留 `LockHeld` 作为错误根源，调用方可以 downcast 出结构化信息。
-            Err(crate::utils::instance_lock::AcquireError::Held(held)) => {
-                return Err(anyhow::Error::new(held));
-            }
-            Err(crate::utils::instance_lock::AcquireError::Io(error)) => {
-                return Err(anyhow::Error::new(error).context("获取单实例锁失败"));
-            }
-        };
+        let instance_lock =
+            match crate::utils::instance_lock::InstanceLock::acquire(&config.network_code) {
+                Ok(lock) => lock,
+                // 保留 `LockHeld` 作为错误根源，调用方可以 downcast 出结构化信息。
+                Err(crate::utils::instance_lock::AcquireError::Held(held)) => {
+                    return Err(anyhow::Error::new(held));
+                }
+                Err(crate::utils::instance_lock::AcquireError::Io(error)) => {
+                    return Err(anyhow::Error::new(error).context("获取单实例锁失败"));
+                }
+            };
         // Install the route source before any server or gossip producer can
         // publish automatic routes. Every source is therefore observed even
         // when it changes during network task startup.
@@ -552,6 +574,8 @@ impl NetworkManager {
             #[cfg(feature = "fec")]
             fec_encoder: shared_fec_encoder,
             instance_lock,
+            bypass_data,
+            bypass_server_exclusions: Mutex::new(None),
         };
         // 连接服务器并注册：注册在实例任务组内后台进行，调用方无需关心注册
         // 动作，通过 current_network 获取网段信息即可
@@ -824,17 +848,81 @@ impl NetworkManager {
                 .set_network(network.ip, network.prefix_len)
                 .await?;
             #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
-            self.device_io_manager.apply_system_routes(routes).await;
-            #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
-            if let Err(error) = self
-                .device_io_manager
-                .set_dns(&self.config.dns)
-                .await
             {
+                // 转发路由表保持原始快照；系统路由在绕过大陆生效时展开为
+                // 非大陆前缀集合，大陆地址不进 TUN。
+                let system_routes = self.plan_system_routes(
+                    &self.config.bypass_cn,
+                    &self.config.server_addr,
+                    Some(network),
+                    routes,
+                );
+                self.device_io_manager
+                    .apply_system_routes(system_routes)
+                    .await;
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+            if let Err(error) = self.device_io_manager.set_dns(&self.config.dns).await {
                 log::warn!("应用隧道 DNS 失败，保留待重试状态: {error:#}");
             }
         }
         Ok(())
+    }
+
+    /// 把完整入站路由快照转换为系统路由：未启用绕过大陆（或数据未加载）
+    /// 时原样返回；生效时把默认规则展开为非大陆前缀，并排除虚拟网段与
+    /// 服务端 IP，防止 vnt 自身连接被路由进 TUN 回环。
+    #[cfg_attr(
+        any(target_os = "android", target_os = "ios", target_os = "tvos"),
+        allow(dead_code)
+    )]
+    pub(crate) fn plan_system_routes(
+        &self,
+        bypass_cfg: &BypassCnConfig,
+        server_addrs: &[ProtocolAddress],
+        network: Option<&NetworkAddr>,
+        routes: Vec<crate::nat::NetInput>,
+    ) -> Vec<crate::nat::NetInput> {
+        if !bypass_cfg.enabled || self.bypass_data.is_none() {
+            return routes;
+        }
+        let mut exclusions = Vec::new();
+        if let Some(network) = network.filter(|network| network.prefix_len > 0) {
+            exclusions.push(network.network());
+        }
+        exclusions.extend(self.server_exclusion_nets(server_addrs));
+        let plan = plan_routes(
+            &routes,
+            bypass_cfg,
+            self.bypass_data.as_deref(),
+            &exclusions,
+        );
+        if plan.bypass_active {
+            for warning in &plan.warnings {
+                log::warn!("{warning}");
+            }
+            log::info!(
+                "绕过大陆已生效：{} 条非大陆前缀经出口节点转发，大陆与私有地址直连",
+                plan.tun_prefix_count
+            );
+        }
+        plan.routes
+    }
+
+    #[cfg_attr(
+        any(target_os = "android", target_os = "ios", target_os = "tvos"),
+        allow(dead_code)
+    )]
+    fn server_exclusion_nets(&self, server_addrs: &[ProtocolAddress]) -> Vec<Ipv4Net> {
+        let mut cache = self.bypass_server_exclusions.lock();
+        if let Some((cached_addrs, nets)) = cache.as_ref() {
+            if cached_addrs == server_addrs {
+                return nets.clone();
+            }
+        }
+        let nets = server_exclusion_nets(server_addrs);
+        *cache = Some((server_addrs.to_vec(), nets.clone()));
+        nets
     }
 
     fn stop_network(&mut self) {
@@ -846,6 +934,124 @@ impl NetworkManager {
     }
     pub fn vnt_api(&self) -> VntApi {
         VntApi::new(self.app_state.clone(), self.server_rpc.clone())
+    }
+}
+
+/// 绕过大陆启用且存在 0.0.0.0/0 input 规则时加载数据文件；
+/// 加载失败返回 Err 使启动失败。其他情况返回 None 且不读文件。
+fn load_bypass_data_if_needed(config: &Config) -> anyhow::Result<Option<Arc<BypassData>>> {
+    let cfg = &config.bypass_cn;
+    if !cfg.enabled {
+        return Ok(None);
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+    {
+        // 移动平台系统路由由宿主 VPN 接口决定，核心不安装系统路由，
+        // 本期绕过大陆分流在移动平台不生效。
+        log::warn!("绕过大陆已启用，但移动平台系统路由由宿主 VPN 接口决定，分流不生效");
+        return Ok(None);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+    {
+        if !config.device_mode.has_device() {
+            log::warn!("绕过大陆已启用，但当前为无虚拟网卡模式，分流不生效");
+            return Ok(None);
+        }
+        if !has_default_input(&config.input) {
+            log::warn!(
+                "绕过大陆已启用，但 input 中没有 0.0.0.0/0 全流量规则，分流不生效，其余行为不变"
+            );
+            return Ok(None);
+        }
+        let data = load_bypass_data(cfg).context("加载绕过大陆数据文件失败")?;
+        log::info!(
+            "绕过大陆数据已加载：geoip '{}' {} 条 IPv4 网段（跳过 IPv6 {} 条），private {} 条（{}）{}",
+            cfg.geoip_code,
+            data.geoip_nets_count,
+            data.ipv6_skipped,
+            data.private_nets_count,
+            if data.private_from_file {
+                "来自 geoip.dat"
+            } else {
+                "内置列表"
+            },
+            if data.inverse_match {
+                "，geoip 条目为 inverse_match 已换算"
+            } else {
+                ""
+            }
+        );
+        if cfg.geosite_path.is_some() {
+            log::info!(
+                "geosite '{}' 已解析：{} 条域名规则（其中正则 {} 条）；本期域名动态分流未落地，实际按 IP 分流",
+                cfg.geosite_code,
+                data.geosite_domains.len(),
+                data.geosite_regex_count
+            );
+        }
+        Ok(Some(Arc::new(data)))
+    }
+}
+
+/// 服务端地址对应的 IPv4 /32 排除段，防止 vnt 自身到服务端的连接
+/// 被分流路由送进 TUN 形成回环。域名在此解析（路由安装前，DNS 尚走物理网卡）；
+/// 解析失败只警告不中断，此时请配合 outbound_interface 绑定物理网卡。
+/// dynamic 协议的真实地址由 DNS TXT/HTTP 决定，无法在此确定，同样建议绑网卡。
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "tvos"),
+    allow(dead_code)
+)]
+fn server_exclusion_nets(server_addrs: &[ProtocolAddress]) -> Vec<Ipv4Net> {
+    let mut nets = Vec::new();
+    for addr in server_addrs {
+        if addr.protocol_type == ProtocolType::Dynamic {
+            log::warn!(
+                "绕过大陆：dynamic 服务端地址无法预先确定 IP，建议设置 outbound_interface 绑定物理网卡以防连接回环"
+            );
+            continue;
+        }
+        let host = strip_host_port(&addr.address);
+        let ips: Vec<std::net::Ipv4Addr> = match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => vec![ip],
+            Ok(IpAddr::V6(_)) => Vec::new(),
+            Err(_) => match (host, 0u16).to_socket_addrs() {
+                Ok(iter) => iter
+                    .filter_map(|sa| match sa.ip() {
+                        IpAddr::V4(ip) => Some(ip),
+                        IpAddr::V6(_) => None,
+                    })
+                    .collect(),
+                Err(e) => {
+                    log::warn!(
+                        "绕过大陆：解析服务端域名 {host} 失败（{e}），未做 IP 排除；如连接异常请设置 outbound_interface 绑定物理网卡"
+                    );
+                    Vec::new()
+                }
+            },
+        };
+        for ip in ips {
+            log::info!("绕过大陆：服务端 IP {ip} 直连（不进 TUN）");
+            nets.push(Ipv4Net::new_assert(ip, 32));
+        }
+    }
+    nets
+}
+
+/// 从 host:port 中取 host 部分（兼容 [ipv6]:port 与无端口写法）。
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "tvos"),
+    allow(dead_code)
+)]
+fn strip_host_port(address: &str) -> &str {
+    let address = address.trim();
+    if let Some(rest) = address.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &rest[..end];
+        }
+    }
+    match address.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => address,
     }
 }
 
@@ -945,11 +1151,7 @@ mod inspect_change_tests {
         )
         .await
         .unwrap();
-        for addresses in [
-            vec!["10.26.0.3", "223.5.5.5"],
-            vec!["10.26.0.4"],
-            vec![],
-        ] {
+        for addresses in [vec!["10.26.0.3", "223.5.5.5"], vec!["10.26.0.4"], vec![]] {
             config.dns = addresses
                 .iter()
                 .map(|address| address.parse().unwrap())

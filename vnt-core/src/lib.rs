@@ -1,3 +1,4 @@
+pub mod bypass_cn;
 pub(crate) mod compression;
 pub mod context;
 pub mod core;

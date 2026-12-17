@@ -50,7 +50,11 @@ impl NetworkManager {
         let structural_change = address.is_some()
             || change.config.input != self.config.input
             || normalized_routes(self.app_state.subnet_route.applied_routes())
-                != normalized_routes(change.routes.clone());
+                != normalized_routes(change.routes.clone())
+            // 绕过大陆生效时服务端 IP 是系统路由排除段，服务端变化也要
+            // 重新规划系统路由，避免新服务端连接被送进 TUN 回环
+            || (self.config.bypass_cn.enabled
+                && server_fields_differ(&self.config, &change.config));
         // 桌面平台 MTU 可热更新（tun-rs set_mtu），纳入网络变更判断；
         // 移动平台 MTU 由宿主的 VPN 接口决定，归 needs_device_restart 覆盖
         #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
@@ -77,7 +81,7 @@ impl NetworkManager {
     /// 判断快照是否包含只能通过重建实例生效的字段：password/cert_mode、
     /// 托管身份（network_code/device_id/device_name/managed）、绑定出口
     /// 网卡（outbound_interface）、本地隧道监听（tunnel_addr/tunnel_port）、
-    /// device_mode、port_mapping、subnet_mapping、output、event_script。
+    /// device_mode、port_mapping、subnet_mapping、output、event_script、bypass_cn。
     ///
     /// 这些字段烘焙在长期存活对象中（加密与 QUIC 证书、连接参数、监听
     /// socket、设备分支、映射表），没有运行期应用路径。为 true 时调用方
@@ -262,8 +266,15 @@ impl NetworkManager {
                     .set_network(address.ip, address.prefix_len)
                     .await?;
             }
+            // 转发路由表保持原始快照；系统路由按绕过大陆配置展开
+            let system_routes = self.plan_system_routes(
+                &change.config.bypass_cn,
+                &change.config.server_addr,
+                desired.or(previous).as_ref(),
+                change.routes.clone(),
+            );
             self.device_io_manager
-                .apply_system_routes(change.routes.clone())
+                .apply_system_routes(system_routes)
                 .await;
             // MTU 热更新：桌面平台 tun-rs 支持动态修改，无需重建设备
             let mtu = change.config.mtu.or(self.config.mtu).unwrap_or(DEFAULT_MTU);
@@ -698,6 +709,8 @@ fn instance_rebuild_fields_differ(current: &Config, target: &Config) -> bool {
         || current.subnet_mapping != target.subnet_mapping
         || current.output != target.output
         || current.event_script != target.event_script
+        // 绕过大陆数据在实例创建时加载，配置变化需重建实例重新加载
+        || current.bypass_cn != target.bypass_cn
 }
 
 /// 设备重建字段差分：重启虚拟网卡任务（或宿主重建 fd 接口）才能生效的
@@ -708,9 +721,7 @@ fn instance_rebuild_fields_differ(current: &Config, target: &Config) -> bool {
     allow(dead_code)
 )]
 fn device_restart_fields_differ(current: &Config, target: &Config) -> bool {
-    current.mtu != target.mtu
-        || current.tun_name != target.tun_name
-        || current.dns != target.dns
+    current.mtu != target.mtu || current.tun_name != target.tun_name || current.dns != target.dns
 }
 
 #[cfg(test)]

@@ -4,7 +4,9 @@ use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use vnt_core::context::config::{Config, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp};
+use vnt_core::context::config::{
+    BypassCnConfig, Config, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp,
+};
 use vnt_core::nat::{NetInput, SubnetMapping};
 use vnt_core::tls::verifier::CertValidationMode;
 use vnt_core::tunnel_core::server::transport::config::ProtocolAddress;
@@ -68,6 +70,16 @@ pub struct FileConfig {
     pub tunnel_addr: Option<Vec<SocketAddr>>,
     pub tunnel_port: Option<u16>,
     pub event_script: Option<String>,
+    /// 是否启用绕过大陆分流（默认 false）
+    pub bypass_cn: Option<bool>,
+    /// geoip.dat 路径（v2rayN 数据文件，默认 geoip.dat）
+    pub geoip_path: Option<PathBuf>,
+    /// geosite.dat 路径（可选，本期仅解析校验）
+    pub geosite_path: Option<PathBuf>,
+    /// geoip 大陆代码（默认 cn）
+    pub geoip_code: Option<String>,
+    /// geosite 大陆类别（默认 cn）
+    pub geosite_code: Option<String>,
 }
 
 impl FileConfig {
@@ -145,7 +157,12 @@ impl FileConfig {
             tcp_stun,
             tunnel_addr,
             tunnel_port,
-            event_script
+            event_script,
+            bypass_cn,
+            geoip_path,
+            geosite_path,
+            geoip_code,
+            geosite_code
         );
         self
     }
@@ -341,6 +358,21 @@ pub struct Args {
     /// 事件脚本路径/命令；网卡创建成功、掉线、重连成功、IP 变化时以参数方式调用
     #[clap(long)]
     pub event_script: Option<String>,
+    /// 启用绕过大陆分流（需配合 input 的 0.0.0.0/0 全流量规则与 geoip.dat）
+    #[clap(long)]
+    pub bypass_cn: bool,
+    /// geoip.dat 路径（v2rayN 数据文件，默认 geoip.dat）
+    #[clap(long)]
+    pub geoip_path: Option<PathBuf>,
+    /// geosite.dat 路径（可选，本期仅解析校验）
+    #[clap(long)]
+    pub geosite_path: Option<PathBuf>,
+    /// geoip 大陆代码（默认 cn）
+    #[clap(long)]
+    pub geoip_code: Option<String>,
+    /// geosite 大陆类别（默认 cn）
+    #[clap(long)]
+    pub geosite_code: Option<String>,
     /// 读取配置文件
     #[arg(long)]
     pub conf: Option<PathBuf>,
@@ -385,7 +417,63 @@ pub fn build_config_from_args_and_file(
     }
 }
 
+/// 合并绕过大陆配置：CLI 优先于配置文件，开关为两者或。
+fn build_bypass_cn(
+    args_enabled: bool,
+    args_geoip_path: Option<PathBuf>,
+    args_geosite_path: Option<PathBuf>,
+    args_geoip_code: Option<String>,
+    args_geosite_code: Option<String>,
+    file: Option<&FileConfig>,
+) -> BypassCnConfig {
+    let default = BypassCnConfig::default();
+    BypassCnConfig {
+        enabled: args_enabled || file.and_then(|f| f.bypass_cn).unwrap_or(false),
+        geoip_path: args_geoip_path.or_else(|| file.and_then(|f| f.geoip_path.clone())),
+        geosite_path: args_geosite_path.or_else(|| file.and_then(|f| f.geosite_path.clone())),
+        geoip_code: args_geoip_code
+            .or_else(|| file.and_then(|f| f.geoip_code.clone()))
+            .unwrap_or(default.geoip_code),
+        geosite_code: args_geosite_code
+            .or_else(|| file.and_then(|f| f.geosite_code.clone()))
+            .unwrap_or(default.geosite_code),
+    }
+}
+
+/// 解析绕过大陆数据文件的相对路径：使用 --conf 时相对配置文件所在目录，
+/// 否则相对当前工作目录。启用且未指定 geoip_path 时默认 geoip.dat。
+pub fn resolve_bypass_paths(config: &mut Config, conf_path: Option<&Path>) {
+    if !config.bypass_cn.enabled {
+        return;
+    }
+    if config.bypass_cn.geoip_path.is_none() {
+        config.bypass_cn.geoip_path = Some(PathBuf::from("geoip.dat"));
+    }
+    let base = conf_path
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf());
+    if let Some(base) = base {
+        for path in [
+            &mut config.bypass_cn.geoip_path,
+            &mut config.bypass_cn.geosite_path,
+        ] {
+            if let Some(p) = path.as_ref().filter(|p| p.is_relative()) {
+                *path = Some(base.join(p));
+            }
+        }
+    }
+}
+
 fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)> {
+    let bypass_cn = build_bypass_cn(
+        args.bypass_cn,
+        args.geoip_path.clone(),
+        args.geosite_path.clone(),
+        args.geoip_code.clone(),
+        args.geosite_code.clone(),
+        Some(&file),
+    );
     let server_addr = if args.server.is_empty() {
         file.to_server_addr()?
     } else {
@@ -481,13 +569,11 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
         no_nat: args.no_nat || file.no_nat.unwrap_or(false),
         device_mode: args.device_mode.or(file.device_mode).unwrap_or_default(),
         mtu: args.mtu.or(file.mtu),
-        dns: parse_dns_servers(
-            if args.dns.is_empty() {
-                file.dns.clone().unwrap_or_default()
-            } else {
-                args.dns.clone()
-            },
-        )?,
+        dns: parse_dns_servers(if args.dns.is_empty() {
+            file.dns.clone().unwrap_or_default()
+        } else {
+            args.dns.clone()
+        })?,
         port_mapping,
         allow_port_mapping: args.allow_mapping || file.allow_mapping.unwrap_or(false),
         allow_reverse_proxy: args.allow_reverse_proxy || file.allow_reverse_proxy.unwrap_or(false),
@@ -497,6 +583,7 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
         tunnel_port,
         event_script: args.event_script.or_else(|| file.event_script.clone()),
         managed: None,
+        bypass_cn,
     };
 
     let ctrl_config = CtrlConfig {
@@ -506,6 +593,14 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
 }
 
 fn build_from_args_only(args: Args) -> anyhow::Result<(Config, CtrlConfig)> {
+    let bypass_cn = build_bypass_cn(
+        args.bypass_cn,
+        args.geoip_path.clone(),
+        args.geosite_path.clone(),
+        args.geoip_code.clone(),
+        args.geosite_code.clone(),
+        None,
+    );
     let (tunnel_addr, tunnel_port) =
         resolve_tunnel_binding(&args.tunnel_addr, args.tunnel_port, None, None)?;
     let device_id = match args.device_id {
@@ -552,6 +647,7 @@ fn build_from_args_only(args: Args) -> anyhow::Result<(Config, CtrlConfig)> {
         tunnel_addr,
         tunnel_port,
         event_script: args.event_script,
+        bypass_cn,
         ..Default::default()
     };
     let ctrl_config = CtrlConfig {
@@ -566,6 +662,7 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
             "configuration key 'no_tun' was removed; use device_mode = \"no|tun|tap\""
         ));
     }
+    let bypass_cn = build_bypass_cn(false, None, None, None, None, Some(&file));
     let server_addr = file.to_server_addr()?;
     let peer_address = file.to_peer_address()?;
     let turn = file.to_turn()?;
@@ -621,6 +718,7 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
         tunnel_port,
         event_script: file.event_script.clone(),
         managed: None,
+        bypass_cn,
     };
     let ctrl_config = CtrlConfig {
         ctrl_port: file.ctrl_port,
@@ -762,6 +860,23 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 # 是否关闭内置子网NAT，关闭(设为true)后需要配置网卡转发，否则无法使用点对网。通常关闭内置子网NAT，使用系统的网卡转发，点对网性能会更好
 # no_nat = false
 
+# --- 绕过大陆分流（类似 v2rayN 的“绕过大陆”路由）---
+# 仅在全流量模式下生效：input 中需有 0.0.0.0/0 规则（如 input = ["0.0.0.0/0,10.26.0.6"]，
+# 表示全部流量经出口节点 10.26.0.6 转发）。启用后大陆 IP 与私有/保留地址走本地物理网卡直连，
+# 非大陆 IP 仍经出口节点转发。未启用（默认）时行为与原版完全一致。
+# bypass_cn = false
+# geoip 数据文件路径，使用 v2rayN 内置的 geoip.dat；相对路径以本配置文件所在目录为基准
+# （纯命令行模式则以当前工作目录为基准）。启用绕过大陆时该文件必须存在且可解析，
+# 否则启动报错，不会静默降级。
+# geoip_path = "geoip.dat"
+# geosite 数据文件路径（可选），使用 v2rayN 内置的 geosite.dat，相对路径基准同上。
+# 注意：本期仅解析校验该文件，域名动态分流尚未落地，实际分流按 IP（geoip）进行。
+# geosite_path = "geosite.dat"
+# geoip 中代表大陆的国家代码（默认 cn，大小写不敏感）
+# geoip_code = "cn"
+# geosite 中代表大陆域名的类别（默认 cn，大小写不敏感）
+# geosite_code = "cn"
+
 # 虚拟网卡模式：no（无网卡）、tun（三层网卡，默认）、tap（二层网卡）
 # device_mode = "tun"
 
@@ -841,7 +956,11 @@ server = ["{example_protocol}://1.2.3.4:29872"]
                 (false, true) => "tcp / wss / dynamic",
                 (false, false) => "tcp / dynamic",
             },
-            example_protocol = if cfg!(feature = "quic") { "quic" } else { "tcp" },
+            example_protocol = if cfg!(feature = "quic") {
+                "quic"
+            } else {
+                "tcp"
+            },
             dynamic_http_hint = if cfg!(feature = "dynamic-http") {
                 "，也支持 dynamic://http(s)://接口 返回的换行分隔地址列表"
             } else {
@@ -869,6 +988,74 @@ mod tests {
             cert_mode: value.map(str::to_owned),
             ..FileConfig::default()
         }
+    }
+
+    #[test]
+    fn test_bypass_cn_defaults_and_file_fields() {
+        // 旧配置文件（无绕过大陆字段）必须原样可读且默认关闭
+        let file: FileConfig =
+            toml::from_str("server = [\"quic://127.0.0.1:29872\"]\nnetwork_code = \"test\"")
+                .unwrap();
+        let (config, _) = build_config_from_args_and_file(None, Some(file)).unwrap();
+        assert!(!config.bypass_cn.enabled);
+        assert_eq!(config.bypass_cn.geoip_code, "cn");
+        assert_eq!(config.bypass_cn.geosite_code, "cn");
+        assert!(config.bypass_cn.geoip_path.is_none());
+
+        // 新字段解析
+        let file: FileConfig = toml::from_str(
+            "server = [\"quic://127.0.0.1:29872\"]\nnetwork_code = \"test\"\n\
+             input = [\"0.0.0.0/0,10.26.0.6\"]\nbypass_cn = true\n\
+             geoip_path = \"data/geoip.dat\"\ngeosite_path = \"data/geosite.dat\"\n\
+             geoip_code = \"CN\"\ngeosite_code = \"cn\"",
+        )
+        .unwrap();
+        let (mut config, _) = build_config_from_args_and_file(None, Some(file)).unwrap();
+        assert!(config.bypass_cn.enabled);
+        assert_eq!(
+            config.bypass_cn.geoip_path.as_deref(),
+            Some(Path::new("data/geoip.dat"))
+        );
+        // 相对路径以配置文件目录为基准
+        resolve_bypass_paths(&mut config, Some(Path::new("/etc/vnt/config.toml")));
+        assert_eq!(
+            config.bypass_cn.geoip_path.as_deref(),
+            Some(Path::new("/etc/vnt/data/geoip.dat"))
+        );
+        assert_eq!(
+            config.bypass_cn.geosite_path.as_deref(),
+            Some(Path::new("/etc/vnt/data/geosite.dat"))
+        );
+    }
+
+    #[test]
+    fn test_bypass_cn_cli_overrides_file_and_overlay() {
+        let file: FileConfig =
+            toml::from_str("geoip_path = \"file-geoip.dat\"\ngeoip_code = \"cn\"").unwrap();
+        let args = Args::try_parse_from([
+            "vnt",
+            "-s",
+            "quic://127.0.0.1:29872",
+            "-n",
+            "test-net",
+            "--bypass-cn",
+            "--geoip-path",
+            "cli-geoip.dat",
+        ])
+        .unwrap();
+        let (config, _) = build_config_from_args_and_file(Some(args), Some(file)).unwrap();
+        assert!(config.bypass_cn.enabled);
+        assert_eq!(
+            config.bypass_cn.geoip_path.as_deref(),
+            Some(Path::new("cli-geoip.dat"))
+        );
+
+        let remote: FileConfig =
+            toml::from_str("bypass_cn = false\ngeoip_path = \"remote.dat\"").unwrap();
+        let local: FileConfig = toml::from_str("bypass_cn = true").unwrap();
+        let merged = remote.overlay(local);
+        assert_eq!(merged.bypass_cn, Some(true));
+        assert_eq!(merged.geoip_path.as_deref(), Some(Path::new("remote.dat")));
     }
 
     #[test]
@@ -939,8 +1126,15 @@ mod tests {
 
     #[test]
     fn dns_servers_parse_and_reject_invalid() {
-        let ok = parse_dns_servers(vec!["10.26.0.3".into(), " 223.5.5.5 ".into(), "".into()]).unwrap();
-        assert_eq!(ok, vec!["10.26.0.3".parse::<std::net::Ipv4Addr>().unwrap(), "223.5.5.5".parse().unwrap()]);
+        let ok =
+            parse_dns_servers(vec!["10.26.0.3".into(), " 223.5.5.5 ".into(), "".into()]).unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                "10.26.0.3".parse::<std::net::Ipv4Addr>().unwrap(),
+                "223.5.5.5".parse().unwrap()
+            ]
+        );
         assert!(parse_dns_servers(vec!["999.1.1.1".into()]).is_err());
         assert!(parse_dns_servers(vec!["10.26.0".into()]).is_err());
         assert!(parse_dns_servers(vec!["abc".into()]).is_err());
@@ -948,17 +1142,17 @@ mod tests {
 
     #[test]
     fn dns_fields_parse_from_file_and_overlay() {
-        let remote: FileConfig = toml::from_str(
-            "server=['tcp://remote:29872']\nnetwork_code='n'\ndns=['10.26.0.3']",
-        )
-        .unwrap();
+        let remote: FileConfig =
+            toml::from_str("server=['tcp://remote:29872']\nnetwork_code='n'\ndns=['10.26.0.3']")
+                .unwrap();
         assert_eq!(remote.dns.as_deref(), Some(&["10.26.0.3".to_string()][..]));
-        let local: FileConfig = toml::from_str(
-            "network_code='n'\ndns=['1.1.1.1','8.8.8.8']",
-        )
-        .unwrap();
+        let local: FileConfig =
+            toml::from_str("network_code='n'\ndns=['1.1.1.1','8.8.8.8']").unwrap();
         let merged = remote.overlay(local);
-        assert_eq!(merged.dns.as_deref(), Some(&["1.1.1.1".to_string(), "8.8.8.8".to_string()][..]));
+        assert_eq!(
+            merged.dns.as_deref(),
+            Some(&["1.1.1.1".to_string(), "8.8.8.8".to_string()][..])
+        );
     }
 
     #[test]

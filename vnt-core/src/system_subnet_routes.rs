@@ -3,6 +3,7 @@
 use crate::nat::NetInput;
 #[cfg(any(not(target_os = "linux"), feature = "route-manager"))]
 use route_manager::{Route, RouteManager};
+use std::collections::HashSet;
 
 #[cfg(all(target_os = "linux", not(feature = "route-manager")))]
 mod ip_command;
@@ -131,10 +132,13 @@ impl<B: RouteBackend> RouteReconciler<B> {
     /// 不应让组网启动失败。失败条目不记入 installed，后续 reconcile 会重试；
     /// 删除失败的条目保留在 installed 中，供重试与 Drop 清理。
     fn reconcile(&mut self, desired: Vec<NetInput>) {
+        // 绕过大陆生效时系统路由可达约 9.5k 条，用集合做成员判断，
+        // 避免对账退化为 O(n^2)；失败语义与原实现一致。
+        let desired_set: HashSet<&NetInput> = desired.iter().collect();
         let stale = self
             .installed
             .iter()
-            .filter(|route| !desired.contains(route))
+            .filter(|route| !desired_set.contains(route))
             .cloned()
             .collect::<Vec<_>>();
         for input in stale {
@@ -148,13 +152,15 @@ impl<B: RouteBackend> RouteReconciler<B> {
             }
         }
 
+        let mut installed_set: HashSet<NetInput> = self.installed.iter().cloned().collect();
         for input in desired {
-            if self.installed.contains(&input) {
+            if installed_set.contains(&input) {
                 continue;
             }
             let route = self.route(&input);
             match self.backend.add(&route) {
                 Ok(()) => {
+                    installed_set.insert(input.clone());
                     self.installed.push(input);
                     log::info!("add route [{route}] successful");
                 }

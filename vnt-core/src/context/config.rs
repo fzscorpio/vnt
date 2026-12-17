@@ -15,6 +15,7 @@ use rustp2p_core::socket::LocalInterface;
 use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, atomic::Ordering};
 
@@ -527,6 +528,36 @@ impl FromStr for DeviceMode {
     }
 }
 
+/// 绕过大陆（bypass CN）分流配置，默认关闭。
+/// 仅在全流量模式（input 含 0.0.0.0/0）下生效：大陆 IP 直连，
+/// 非大陆 IP 经 input 指定的出口节点转发。数据文件为 v2rayN 的
+/// geoip.dat / geosite.dat。详见 crate::bypass_cn。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BypassCnConfig {
+    /// 是否启用绕过大陆分流（默认 false，关闭时行为与原版一致）
+    pub enabled: bool,
+    /// geoip.dat 路径（默认 geoip.dat，相对路径的解析基准见 CLI 文档）
+    pub geoip_path: Option<PathBuf>,
+    /// geosite.dat 路径（可选；本期仅解析校验，域名动态分流未落地）
+    pub geosite_path: Option<PathBuf>,
+    /// geoip 中代表大陆的 country_code（默认 "cn"，大小写不敏感）
+    pub geoip_code: String,
+    /// geosite 中代表大陆域名的类别（默认 "cn"，大小写不敏感）
+    pub geosite_code: String,
+}
+
+impl Default for BypassCnConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            geoip_path: None,
+            geosite_path: None,
+            geoip_code: "cn".to_string(),
+            geosite_code: "cn".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub server_addr: Vec<ProtocolAddress>,
@@ -575,6 +606,8 @@ pub struct Config {
     /// Opaque server-management credential. Its Debug implementation is
     /// deliberately redacted.
     pub managed: Option<ManagedRegistration>,
+    /// 绕过大陆分流配置（默认关闭；本地客户端自有，订阅信封不下发）
+    pub bypass_cn: BypassCnConfig,
 }
 
 #[derive(Clone)]
@@ -745,6 +778,27 @@ impl Config {
         if let Some(event_script) = &self.event_script {
             table.insert("event_script".into(), event_script.clone().into());
         }
+        if self.bypass_cn.enabled {
+            table.insert("bypass_cn".into(), true.into());
+        }
+        if let Some(path) = &self.bypass_cn.geoip_path {
+            table.insert("geoip_path".into(), path.display().to_string().into());
+        }
+        if let Some(path) = &self.bypass_cn.geosite_path {
+            table.insert("geosite_path".into(), path.display().to_string().into());
+        }
+        if self.bypass_cn.geoip_code != "cn" {
+            table.insert(
+                "geoip_code".into(),
+                self.bypass_cn.geoip_code.clone().into(),
+            );
+        }
+        if self.bypass_cn.geosite_code != "cn" {
+            table.insert(
+                "geosite_code".into(),
+                self.bypass_cn.geosite_code.clone().into(),
+            );
+        }
         let mut text = toml::to_string(&table).unwrap_or_default();
         let mut header = String::from(
             "# 当前生效配置（本地配置与服务端下发合并后的结果）
@@ -828,8 +882,7 @@ impl Config {
                 bail!("{protocol} is disabled in this build; use a tcp:// server");
             }
             #[cfg(not(feature = "dynamic-http"))]
-            if addr.protocol_type == ProtocolType::Dynamic && http_get::is_http_url(&addr.address)
-            {
+            if addr.protocol_type == ProtocolType::Dynamic && http_get::is_http_url(&addr.address) {
                 bail!(http_get::DISABLED);
             }
         }
@@ -1446,10 +1499,7 @@ mod tests {
         let config = Config {
             network_code: "net".to_string(),
             device_id: "dev".to_string(),
-            dns: vec![
-                Ipv4Addr::new(10, 26, 0, 3),
-                Ipv4Addr::new(223, 5, 5, 5),
-            ],
+            dns: vec![Ipv4Addr::new(10, 26, 0, 3), Ipv4Addr::new(223, 5, 5, 5)],
             ..Config::default()
         };
         let text = config.to_toml_string();

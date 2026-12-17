@@ -1,5 +1,8 @@
 use anyhow::Context;
-use args_config::{Args, CtrlConfig, FileConfig, InvalidCertMode, build_config_from_args_and_file};
+use args_config::{
+    Args, CtrlConfig, FileConfig, InvalidCertMode, build_config_from_args_and_file,
+    resolve_bypass_paths,
+};
 use std::path::Path;
 use vnt_ipc as vnt_core;
 
@@ -125,8 +128,11 @@ fn resolve_configuration(
             effective_args.network_code = Some(String::new());
         }
     }
-    let (config, ctrl) = build_config_from_args_and_file(Some(effective_args), Some(merged))
+    let conf_path = effective_args.conf.clone();
+    let (mut config, ctrl) = build_config_from_args_and_file(Some(effective_args), Some(merged))
         .context("invalid configuration")?;
+    // 绕过大陆数据文件的相对路径以配置文件目录为基准（无配置文件时为当前目录）
+    resolve_bypass_paths(&mut config, conf_path.as_deref());
     let mut comparable = config.clone();
     comparable.managed = None;
     let signature = format!("{comparable:?}|ctrl_port={:?}", ctrl.ctrl_port);

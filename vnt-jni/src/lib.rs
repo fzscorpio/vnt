@@ -1587,6 +1587,7 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         tunnel_port: cfg.tunnel_port,
         event_script: cfg.event_script,
         managed: None,
+        bypass_cn: Default::default(),
     };
     // 托管实例的身份只来自订阅信封（RuntimeChangeManager 合并时以信封为准），
     // 订阅链接本身不携带 network_code/device_id，本地 JSON 的同类值全部忽略
