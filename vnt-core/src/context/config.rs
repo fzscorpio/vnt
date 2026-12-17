@@ -528,6 +528,47 @@ impl FromStr for DeviceMode {
     }
 }
 
+/// 绕过大陆分流模式。
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BypassCnMode {
+    /// 系统路由表分流：把非大陆前缀集合（约 9500 条）逐条路由进 TUN，
+    /// 大陆 IP 不进 TUN、走物理网卡真直连。核心包路径零改动。
+    #[default]
+    Route,
+    /// 程序内判断：默认路由整体进 TUN，逐包查 geoip；大陆/私有 IP 在
+    /// 本地经物理网卡中继直连，DNS（53 端口）与非大陆 IP 经出口节点转发。
+    /// 不装大量系统路由，但大陆流量过一遍用户态中继。
+    Packet,
+}
+
+impl BypassCnMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Route => "route",
+            Self::Packet => "packet",
+        }
+    }
+}
+
+impl Display for BypassCnMode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BypassCnMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "route" => Ok(Self::Route),
+            "packet" => Ok(Self::Packet),
+            _ => bail!("invalid bypass_cn_mode '{value}', expected one of: route, packet"),
+        }
+    }
+}
+
 /// 绕过大陆（bypass CN）分流配置，默认关闭。
 /// 仅在全流量模式（input 含 0.0.0.0/0）下生效：大陆 IP 直连，
 /// 非大陆 IP 经 input 指定的出口节点转发。数据文件为 v2rayN 的
@@ -536,6 +577,8 @@ impl FromStr for DeviceMode {
 pub struct BypassCnConfig {
     /// 是否启用绕过大陆分流（默认 false，关闭时行为与原版一致）
     pub enabled: bool,
+    /// 分流模式（默认 route 系统路由表分流；packet 为程序内判断）
+    pub mode: BypassCnMode,
     /// geoip.dat 路径（默认 geoip.dat，相对路径的解析基准见 CLI 文档）
     pub geoip_path: Option<PathBuf>,
     /// geosite.dat 路径（可选；本期仅解析校验，域名动态分流未落地）
@@ -550,6 +593,7 @@ impl Default for BypassCnConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: BypassCnMode::Route,
             geoip_path: None,
             geosite_path: None,
             geoip_code: "cn".to_string(),
@@ -780,6 +824,9 @@ impl Config {
         }
         if self.bypass_cn.enabled {
             table.insert("bypass_cn".into(), true.into());
+        }
+        if self.bypass_cn.mode != BypassCnMode::Route {
+            table.insert("bypass_cn_mode".into(), self.bypass_cn.mode.as_str().into());
         }
         if let Some(path) = &self.bypass_cn.geoip_path {
             table.insert("geoip_path".into(), path.display().to_string().into());

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use vnt_core::context::config::{
-    BypassCnConfig, Config, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp,
+    BypassCnConfig, BypassCnMode, Config, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp,
 };
 use vnt_core::nat::{NetInput, SubnetMapping};
 use vnt_core::tls::verifier::CertValidationMode;
@@ -72,6 +72,8 @@ pub struct FileConfig {
     pub event_script: Option<String>,
     /// 是否启用绕过大陆分流（默认 false）
     pub bypass_cn: Option<bool>,
+    /// 绕过大陆分流模式：route（系统路由表，默认）或 packet（程序内判断）
+    pub bypass_cn_mode: Option<String>,
     /// geoip.dat 路径（v2rayN 数据文件，默认 geoip.dat）
     pub geoip_path: Option<PathBuf>,
     /// geosite.dat 路径（可选，本期仅解析校验）
@@ -159,6 +161,7 @@ impl FileConfig {
             tunnel_port,
             event_script,
             bypass_cn,
+            bypass_cn_mode,
             geoip_path,
             geosite_path,
             geoip_code,
@@ -361,6 +364,9 @@ pub struct Args {
     /// 启用绕过大陆分流（需配合 input 的 0.0.0.0/0 全流量规则与 geoip.dat）
     #[clap(long)]
     pub bypass_cn: bool,
+    /// 绕过大陆分流模式：route（系统路由表分流，默认）或 packet（程序内逐包判断，大陆本地直连、DNS 经出口节点）
+    #[clap(long)]
+    pub bypass_cn_mode: Option<BypassCnMode>,
     /// geoip.dat 路径（v2rayN 数据文件，默认 geoip.dat）
     #[clap(long)]
     pub geoip_path: Option<PathBuf>,
@@ -420,15 +426,24 @@ pub fn build_config_from_args_and_file(
 /// 合并绕过大陆配置：CLI 优先于配置文件，开关为两者或。
 fn build_bypass_cn(
     args_enabled: bool,
+    args_mode: Option<BypassCnMode>,
     args_geoip_path: Option<PathBuf>,
     args_geosite_path: Option<PathBuf>,
     args_geoip_code: Option<String>,
     args_geosite_code: Option<String>,
     file: Option<&FileConfig>,
-) -> BypassCnConfig {
+) -> anyhow::Result<BypassCnConfig> {
     let default = BypassCnConfig::default();
-    BypassCnConfig {
+    let mode = match args_mode {
+        Some(mode) => mode,
+        None => match file.and_then(|f| f.bypass_cn_mode.as_deref()) {
+            Some(value) => value.parse::<BypassCnMode>()?,
+            None => default.mode,
+        },
+    };
+    Ok(BypassCnConfig {
         enabled: args_enabled || file.and_then(|f| f.bypass_cn).unwrap_or(false),
+        mode,
         geoip_path: args_geoip_path.or_else(|| file.and_then(|f| f.geoip_path.clone())),
         geosite_path: args_geosite_path.or_else(|| file.and_then(|f| f.geosite_path.clone())),
         geoip_code: args_geoip_code
@@ -437,7 +452,7 @@ fn build_bypass_cn(
         geosite_code: args_geosite_code
             .or_else(|| file.and_then(|f| f.geosite_code.clone()))
             .unwrap_or(default.geosite_code),
-    }
+    })
 }
 
 /// 解析绕过大陆数据文件的相对路径：使用 --conf 时相对配置文件所在目录，
@@ -468,12 +483,13 @@ pub fn resolve_bypass_paths(config: &mut Config, conf_path: Option<&Path>) {
 fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)> {
     let bypass_cn = build_bypass_cn(
         args.bypass_cn,
+        args.bypass_cn_mode,
         args.geoip_path.clone(),
         args.geosite_path.clone(),
         args.geoip_code.clone(),
         args.geosite_code.clone(),
         Some(&file),
-    );
+    )?;
     let server_addr = if args.server.is_empty() {
         file.to_server_addr()?
     } else {
@@ -595,12 +611,13 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
 fn build_from_args_only(args: Args) -> anyhow::Result<(Config, CtrlConfig)> {
     let bypass_cn = build_bypass_cn(
         args.bypass_cn,
+        args.bypass_cn_mode,
         args.geoip_path.clone(),
         args.geosite_path.clone(),
         args.geoip_code.clone(),
         args.geosite_code.clone(),
         None,
-    );
+    )?;
     let (tunnel_addr, tunnel_port) =
         resolve_tunnel_binding(&args.tunnel_addr, args.tunnel_port, None, None)?;
     let device_id = match args.device_id {
@@ -662,7 +679,7 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
             "configuration key 'no_tun' was removed; use device_mode = \"no|tun|tap\""
         ));
     }
-    let bypass_cn = build_bypass_cn(false, None, None, None, None, Some(&file));
+    let bypass_cn = build_bypass_cn(false, None, None, None, None, None, Some(&file))?;
     let server_addr = file.to_server_addr()?;
     let peer_address = file.to_peer_address()?;
     let turn = file.to_turn()?;
@@ -865,6 +882,13 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 # 表示全部流量经出口节点 10.26.0.6 转发）。启用后大陆 IP 与私有/保留地址走本地物理网卡直连，
 # 非大陆 IP 仍经出口节点转发。未启用（默认）时行为与原版完全一致。
 # bypass_cn = false
+# 分流模式（默认 route）：
+#   route  = 系统路由表分流，把约 9500 条非大陆前缀逐条路由进 TUN，大陆流量真直连；
+#   packet = 程序内逐包判断，默认路由整体进 TUN、不装大量系统路由，大陆流量在本地
+#            中继直连（过一遍用户态协议栈），DNS（53 端口）强制经出口节点转发。
+#            packet 模式仅 TUN 可用，且会绑定物理网卡防回环（未设 outbound_interface
+#            时自动探测默认出口网卡）。
+# bypass_cn_mode = "route"
 # geoip 数据文件路径，使用 v2rayN 内置的 geoip.dat；相对路径以本配置文件所在目录为基准
 # （纯命令行模式则以当前工作目录为基准）。启用绕过大陆时该文件必须存在且可解析，
 # 否则启动报错，不会静默降级。
@@ -1056,6 +1080,49 @@ mod tests {
         let merged = remote.overlay(local);
         assert_eq!(merged.bypass_cn, Some(true));
         assert_eq!(merged.geoip_path.as_deref(), Some(Path::new("remote.dat")));
+    }
+
+    #[test]
+    fn test_bypass_cn_mode_file_cli_and_invalid() {
+        // 默认 route，旧 config 不受影响
+        let file: FileConfig =
+            toml::from_str("server = [\"quic://127.0.0.1:29872\"]\nnetwork_code = \"test\"")
+                .unwrap();
+        let (config, _) = build_config_from_args_and_file(None, Some(file)).unwrap();
+        assert_eq!(config.bypass_cn.mode, BypassCnMode::Route);
+
+        // 配置文件 packet
+        let file: FileConfig = toml::from_str(
+            "server = [\"quic://127.0.0.1:29872\"]\nnetwork_code = \"test\"\n\
+             bypass_cn = true\nbypass_cn_mode = \"packet\"",
+        )
+        .unwrap();
+        let (config, _) = build_config_from_args_and_file(None, Some(file)).unwrap();
+        assert_eq!(config.bypass_cn.mode, BypassCnMode::Packet);
+
+        // CLI 优先于配置文件
+        let file: FileConfig = toml::from_str("bypass_cn_mode = \"packet\"").unwrap();
+        let args = Args::try_parse_from([
+            "vnt",
+            "-s",
+            "quic://127.0.0.1:29872",
+            "-n",
+            "test-net",
+            "--bypass-cn",
+            "--bypass-cn-mode",
+            "route",
+        ])
+        .unwrap();
+        let (config, _) = build_config_from_args_and_file(Some(args), Some(file)).unwrap();
+        assert_eq!(config.bypass_cn.mode, BypassCnMode::Route);
+
+        // 非法模式报错，不静默降级
+        let file: FileConfig = toml::from_str(
+            "server = [\"quic://127.0.0.1:29872\"]\nnetwork_code = \"test\"\n\
+             bypass_cn_mode = \"bogus\"",
+        )
+        .unwrap();
+        assert!(build_config_from_args_and_file(None, Some(file)).is_err());
     }
 
     #[test]

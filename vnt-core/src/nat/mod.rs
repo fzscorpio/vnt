@@ -109,10 +109,16 @@ impl SubnetExternalRoute {
         self.publish(routes);
     }
     pub fn route(&self, ip: &Ipv4Addr) -> Option<Ipv4Addr> {
+        self.route_match(ip).map(|(target_ip, _)| target_ip)
+    }
+    /// 与 route 相同，但同时返回命中规则的前缀长度。
+    /// 绕过大陆 packet 模式据此区分“经默认规则（/0）转发”与
+    /// “经更具体的 input 规则转发”（后者不做逐包分流决策）。
+    pub fn route_match(&self, ip: &Ipv4Addr) -> Option<(Ipv4Addr, u8)> {
         let route_table = self.applied_routes.load();
         for net in route_table.iter() {
             if net.net.contains(ip) {
-                return Some(net.target_ip);
+                return Some((net.target_ip, net.net.prefix_len()));
             }
         }
         None

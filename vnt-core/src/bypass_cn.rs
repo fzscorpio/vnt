@@ -4,18 +4,28 @@
 //! 格式，源自 Loyalsoldier/v2ray-rules-dat）。这里手写最小 protobuf 解码器，
 //! 不引入 protoc 构建依赖。
 //!
-//! 分流方式为“系统路由表分流”：全流量模式（input 含 `0.0.0.0/0`）下，
-//! 不把默认路由整体指向 TUN，而是计算“非大陆前缀集合”
-//! （全 IPv4 空间减去 geoip 大陆前缀、geoip:private 私有/保留段，
-//! 再减去调用方给出的排除段），逐条把这些前缀路由进 TUN；
-//! 大陆 IP 不进 TUN，走物理网卡默认路由真直连。核心包转发路径零改动。
+//! 两种分流模式（`bypass_cn_mode`，默认 `route`）：
+//!
+//! - `route` 系统路由表分流：全流量模式（input 含 `0.0.0.0/0`）下，
+//!   不把默认路由整体指向 TUN，而是计算“非大陆前缀集合”
+//!   （全 IPv4 空间减去 geoip 大陆前缀、geoip:private 私有/保留段，
+//!   再减去调用方给出的排除段），逐条把这些前缀路由进 TUN；
+//!   大陆 IP 不进 TUN，走物理网卡默认路由真直连。核心包转发路径零改动，
+//!   代价是约 9500 条系统路由的安装/清理时间与路由表占用。
+//! - `packet` 程序内判断：默认路由原样进 TUN，TUN 读入、拟经默认规则
+//!   转发给出口节点的 IPv4 包在转发前逐包查 geoip（区间二分查找）：
+//!   虚拟网段走对端原逻辑；DNS（目的端口 53，UDP/TCP）强制经出口节点；
+//!   大陆/私有 IP 在本地经物理网卡中继直连（复用 internal_nat 的
+//!   用户态协议栈 + 真实 socket，见 [`crate::nat::internal_nat`]）；
+//!   其余经出口节点。不装大量系统路由，代价是大陆流量过一遍用户态中继。
 //!
 //! 域名分流限制：vnt 在 TUN 层只看到 IP 包，要按域名分流必须拦截
 //! DNS 查询做嗅探并动态下发主机路由，侵入包路径且涉及物理网关探测，
 //! 本期不落地动态域名分流；这里只提供 geosite 解析与域名匹配，
-//! 供后续实现或外部工具使用。IP 分流完整生效。
+//! 供后续实现或外部工具使用。IP 分流完整生效。DoH（443）无法识别，
+//! 按 IP 规则走。
 
-use crate::context::config::BypassCnConfig;
+use crate::context::config::{BypassCnConfig, BypassCnMode};
 use crate::nat::NetInput;
 use anyhow::{Context, bail};
 use ipnet::Ipv4Net;
@@ -61,6 +71,9 @@ pub struct BypassData {
     /// 直连网段：geoip 指定代码（如 cn）+ geoip:private 私有/保留段。
     /// 若 geoip 条目 inverse_match 为 true，这里已换算为实际直连集合。
     pub direct_nets: Vec<Ipv4Net>,
+    /// 直连集合合并后的区间形式（packet 模式逐包二分查找用；
+    /// 与 direct_nets 同源，load_bypass_data 时构建）
+    pub direct_intervals: Vec<(u64, u64)>,
     /// geoip 指定代码条目的 IPv4 网段数（换算前）
     pub geoip_nets_count: usize,
     /// private 网段数（来自 geoip.dat 的 private 条目或内置列表）
@@ -92,6 +105,129 @@ pub struct RoutePlan {
 /// input 中是否存在默认路由规则 0.0.0.0/0。
 pub fn has_default_input(input: &[NetInput]) -> bool {
     input.iter().any(|x| x.net.prefix_len() == 0)
+}
+
+impl BypassData {
+    /// 目的 IP 是否属于直连集合（大陆段 ∪ private/保留段）。
+    /// 区间已排序合并，二分查找，逐包调用开销可忽略。
+    pub fn is_direct(&self, ip: Ipv4Addr) -> bool {
+        let value = u32::from(ip) as u64;
+        // 找第一个 start > value 的区间，其前一个区间是唯一可能包含者
+        let idx = self
+            .direct_intervals
+            .partition_point(|&(start, _)| start <= value);
+        idx > 0 && value <= self.direct_intervals[idx - 1].1
+    }
+
+    /// 测试/外部构造用：由直连网段直接构建（区间同步生成）。
+    pub fn from_direct_nets(direct_nets: Vec<Ipv4Net>) -> Self {
+        Self {
+            direct_intervals: nets_to_intervals(&direct_nets),
+            direct_nets,
+            ..Default::default()
+        }
+    }
+}
+
+/// packet 模式单包决策结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketDecision {
+    /// 虚拟网段/对端虚拟 IP：按原逻辑走对端，不进本地中继
+    Peer,
+    /// 经出口节点（B）转发：DNS 与非大陆流量
+    Exit,
+    /// 本地直连中继：大陆/私有 IP 经物理网卡发出
+    Local,
+}
+
+/// packet 模式决策，顺序固定：
+/// 1. 虚拟网段 → Peer；
+/// 2. DNS（目的端口 53，UDP/TCP）→ Exit，不看目的 IP；
+/// 3. 大陆/私有 IP → Local；
+/// 4. 其余 → Exit。
+///
+/// `dest_port` 为 None 表示非 TCP/UDP 或分片非首片（无端口信息），
+/// 此时跳过 DNS 规则、只按 IP 判断。
+pub fn decide_packet(
+    dest: Ipv4Addr,
+    dest_port: Option<u16>,
+    virtual_net: Option<Ipv4Net>,
+    data: &BypassData,
+) -> PacketDecision {
+    if let Some(net) = virtual_net
+        && net.contains(&dest)
+    {
+        return PacketDecision::Peer;
+    }
+    if dest_port == Some(53) {
+        return PacketDecision::Exit;
+    }
+    if data.is_direct(dest) {
+        PacketDecision::Local
+    } else {
+        PacketDecision::Exit
+    }
+}
+
+/// 从 IPv4 包提取 TCP/UDP 目的端口。非 TCP/UDP、分片非首片、
+/// 头部截断时返回 None（调用方只按 IP 决策）。
+pub fn ipv4_dest_port(packet: &[u8]) -> Option<u16> {
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        return None;
+    }
+    let header_len = (packet[0] & 0x0f) as usize * 4;
+    if header_len < 20 || packet.len() < header_len + 4 {
+        return None;
+    }
+    // 分片偏移非 0 的非首片不含传输层头部
+    let fragment_offset = u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff;
+    if fragment_offset != 0 {
+        return None;
+    }
+    match packet[9] {
+        // TCP / UDP：目的端口在传输层头部偏移 2
+        6 | 17 => Some(u16::from_be_bytes([
+            packet[header_len + 2],
+            packet[header_len + 3],
+        ])),
+        _ => None,
+    }
+}
+
+/// packet 模式运行期句柄：分流数据 + 本地直连中继。
+/// 仅在 bypass_cn 启用、mode=packet、TUN 模式且存在默认 input 规则时
+/// 由 core 层创建，挂到 TUN 出站路径做逐包决策。
+pub(crate) struct PacketBypass {
+    data: std::sync::Arc<BypassData>,
+    relay: crate::nat::internal_nat::LocalEgressRelay,
+}
+
+impl PacketBypass {
+    pub(crate) fn new(
+        data: std::sync::Arc<BypassData>,
+        relay: crate::nat::internal_nat::LocalEgressRelay,
+    ) -> Self {
+        Self { data, relay }
+    }
+
+    /// 对拟经默认规则转发的包做决策；Local 时已喂给本地中继并返回 true，
+    /// 调用方不要再转发给出口节点。Exit/Peer 返回 false，走原路径。
+    pub(crate) async fn handle_local(
+        &self,
+        packet: &[u8],
+        dest: Ipv4Addr,
+        virtual_net: Option<Ipv4Net>,
+    ) -> bool {
+        match decide_packet(dest, ipv4_dest_port(packet), virtual_net, &self.data) {
+            PacketDecision::Local => {
+                if let Err(e) = self.relay.send(packet).await {
+                    log::warn!("绕过大陆本地中继发送失败: {e:?}");
+                }
+                true
+            }
+            PacketDecision::Peer | PacketDecision::Exit => false,
+        }
+    }
 }
 
 /// 读取并解析 geoip.dat（及可选的 geosite.dat）。
@@ -165,6 +301,7 @@ pub fn load_bypass_data(cfg: &BypassCnConfig) -> anyhow::Result<BypassData> {
         private_from_file,
         inverse_match: geoip_entry.inverse_match,
         ipv6_skipped: geoip_entry.ipv6_skipped + private_ipv6_skipped,
+        direct_intervals: nets_to_intervals(&direct_nets),
         direct_nets,
         ..Default::default()
     };
@@ -203,7 +340,11 @@ pub fn load_bypass_data(cfg: &BypassCnConfig) -> anyhow::Result<BypassData> {
 ///
 /// - 未启用：原样返回 input，行为与原版完全一致。
 /// - 启用但没有 0.0.0.0/0 规则：原样返回并给出警告（不生效）。
-/// - 启用且有 0.0.0.0/0 规则：第一条默认规则展开为非大陆前缀集合
+/// - packet 模式：默认规则原样安装（0.0.0.0/0 进 TUN），不做补集展开，
+///   分流在包路径逐包判断；`exclusions` 不参与（服务端连接靠物理网卡
+///   绑定防回环，见 core 层说明）。多余的默认规则保留原样并警告，
+///   转发面按最长前缀/首条默认规则取出口。
+/// - route 模式：第一条默认规则展开为非大陆前缀集合
 ///   （网关仍为该规则的出口节点虚拟 IP）；其余非默认规则保持原样，
 ///   且其网段会从非大陆集合中排除，避免与更具体的规则冲突；
 ///   多余的默认规则丢弃并警告。`exclusions` 为调用方额外排除段
@@ -241,6 +382,25 @@ pub fn plan_routes(
             tun_prefix_count: 0,
         };
     };
+
+    if cfg.mode == BypassCnMode::Packet {
+        // packet 模式不展开系统路由：默认规则原样进 TUN，逐包判断。
+        let mut warnings = Vec::new();
+        for (i, rule) in input.iter().enumerate() {
+            if rule.net.prefix_len() == 0 && i != default_idx {
+                warnings.push(format!(
+                    "input 中有多条 0.0.0.0/0 规则，packet 模式逐包判断仅针对经默认规则转发的流量，出口以转发路由表首条默认规则（{}）为准，忽略出口 {} 的默认规则",
+                    input[default_idx].target_ip, rule.target_ip
+                ));
+            }
+        }
+        return RoutePlan {
+            routes: input.to_vec(),
+            bypass_active: true,
+            warnings,
+            tun_prefix_count: 0,
+        };
+    }
 
     // 进 TUN 集合 = 全空间 - 直连段 - 调用方排除段 - 其他 input 规则网段
     let mut excluded: Vec<Ipv4Net> = data.direct_nets.clone();
@@ -923,5 +1083,184 @@ mod tests {
         assert_eq!(loaded.geosite_domains.len(), 4);
         assert_eq!(loaded.geosite_regex_count, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_data() -> BypassData {
+        let mut nets: Vec<Ipv4Net> = vec![
+            "223.5.5.0/24".parse().unwrap(),
+            "1.0.1.0/24".parse().unwrap(),
+        ];
+        nets.extend(builtin_private_nets());
+        BypassData::from_direct_nets(nets)
+    }
+
+    #[test]
+    fn decide_packet_order() {
+        let data = sample_data();
+        let vnet: Ipv4Net = "10.26.0.0/24".parse().unwrap();
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        // 大陆 IP 非 DNS → 本地直连
+        assert_eq!(
+            decide_packet(ip("223.5.5.5"), Some(443), Some(vnet), &data),
+            PacketDecision::Local
+        );
+        // 大陆 IP 的 DNS → 强制经出口
+        assert_eq!(
+            decide_packet(ip("223.5.5.5"), Some(53), Some(vnet), &data),
+            PacketDecision::Exit
+        );
+        // 非大陆 → 出口（DNS 与否都一样）
+        assert_eq!(
+            decide_packet(ip("8.8.8.8"), Some(443), Some(vnet), &data),
+            PacketDecision::Exit
+        );
+        assert_eq!(
+            decide_packet(ip("8.8.8.8"), Some(53), Some(vnet), &data),
+            PacketDecision::Exit
+        );
+        // 私有 IP → 本地
+        assert_eq!(
+            decide_packet(ip("192.168.1.1"), Some(80), Some(vnet), &data),
+            PacketDecision::Local
+        );
+        // 虚拟网段 → 对端原逻辑（即使端口 53 也不改判）
+        assert_eq!(
+            decide_packet(ip("10.26.0.6"), Some(53), Some(vnet), &data),
+            PacketDecision::Peer
+        );
+        assert_eq!(
+            decide_packet(ip("10.26.0.6"), Some(51916), Some(vnet), &data),
+            PacketDecision::Peer
+        );
+        // 无端口（ICMP/分片非首片）只按 IP
+        assert_eq!(
+            decide_packet(ip("223.5.5.5"), None, Some(vnet), &data),
+            PacketDecision::Local
+        );
+        assert_eq!(
+            decide_packet(ip("8.8.8.8"), None, Some(vnet), &data),
+            PacketDecision::Exit
+        );
+        // is_direct 边界
+        assert!(data.is_direct(ip("223.5.5.0")));
+        assert!(data.is_direct(ip("223.5.5.255")));
+        assert!(!data.is_direct(ip("223.5.6.1")));
+        assert!(!data.is_direct(ip("1.1.1.1")));
+    }
+
+    #[test]
+    fn dest_port_extraction() {
+        let make = |proto: u8, frag: u16, dst_port: u16| {
+            let mut pkt = vec![0u8; 28];
+            pkt[0] = 0x45;
+            pkt[6..8].copy_from_slice(&frag.to_be_bytes());
+            pkt[9] = proto;
+            pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+            pkt
+        };
+        assert_eq!(ipv4_dest_port(&make(17, 0, 53)), Some(53)); // UDP DNS
+        assert_eq!(ipv4_dest_port(&make(6, 0, 53)), Some(53)); // TCP DNS
+        assert_eq!(ipv4_dest_port(&make(6, 0, 443)), Some(443));
+        assert_eq!(ipv4_dest_port(&make(1, 0, 0)), None); // ICMP 无端口
+        // 分片非首片（offset=1）无传输层头部
+        assert_eq!(ipv4_dest_port(&make(17, 1, 53)), None);
+        // 首片带 MF 标志仍有头部
+        assert_eq!(ipv4_dest_port(&make(17, 0x2000, 53)), Some(53));
+        assert_eq!(ipv4_dest_port(&[0x45; 10]), None); // 截断
+        assert_eq!(ipv4_dest_port(&[]), None);
+    }
+
+    #[test]
+    fn plan_packet_mode_keeps_default_route() {
+        let rules = input(&["0.0.0.0/0,10.26.0.6", "203.0.113.0/24,10.26.0.7"]);
+        let cfg = BypassCnConfig {
+            enabled: true,
+            mode: BypassCnMode::Packet,
+            ..Default::default()
+        };
+        let plan = plan_routes(&rules, &cfg, Some(&sample_data()), &[]);
+        assert!(plan.bypass_active);
+        // 系统路由原样：默认规则不展开，无约 9500 条前缀
+        assert_eq!(plan.routes, rules);
+        assert_eq!(plan.tun_prefix_count, 0);
+        assert!(plan.warnings.is_empty());
+    }
+
+    #[test]
+    fn plan_route_mode_unchanged_by_packet_addition() {
+        // 默认 mode=route，行为与 packet 模式加入前一致：展开补集
+        let rules = input(&["0.0.0.0/0,10.26.0.6"]);
+        let cfg = BypassCnConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(cfg.mode, BypassCnMode::Route);
+        let plan = plan_routes(&rules, &cfg, Some(&sample_data()), &[]);
+        assert!(plan.bypass_active);
+        assert!(plan.tun_prefix_count > 0);
+        assert!(plan.routes.iter().all(|r| r.net.prefix_len() != 0));
+    }
+
+    /// 真实数据验证（手动运行）：
+    /// BYPASS_GEOIP_PATH=/path/geoip.dat BYPASS_GEOSITE_PATH=/path/geosite.dat \
+    ///   cargo test -p vnt-core --lib bypass_cn::tests::real_data_decisions -- --ignored --nocapture
+    #[test]
+    #[ignore = "需要真实 geoip.dat/geosite.dat，经环境变量指定路径"]
+    fn real_data_decisions() {
+        let geoip_path = std::env::var("BYPASS_GEOIP_PATH").expect("BYPASS_GEOIP_PATH");
+        let geosite_path = std::env::var("BYPASS_GEOSITE_PATH").ok();
+        let cfg = BypassCnConfig {
+            enabled: true,
+            mode: BypassCnMode::Packet,
+            geoip_path: Some(geoip_path.into()),
+            geosite_path: geosite_path.map(Into::into),
+            ..Default::default()
+        };
+        let data = load_bypass_data(&cfg).unwrap();
+        println!(
+            "geoip cn {} 条 IPv4（跳过 IPv6 {}），private {} 条，直连区间 {} 段，geosite {} 条",
+            data.geoip_nets_count,
+            data.ipv6_skipped,
+            data.private_nets_count,
+            data.direct_intervals.len(),
+            data.geosite_domains.len()
+        );
+        let vnet: Ipv4Net = "10.26.0.0/24".parse().unwrap();
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        assert_eq!(
+            decide_packet(ip("223.5.5.5"), Some(443), Some(vnet), &data),
+            PacketDecision::Local,
+            "223.5.5.5 非 53 应本地直连"
+        );
+        assert_eq!(
+            decide_packet(ip("223.5.5.5"), Some(53), Some(vnet), &data),
+            PacketDecision::Exit,
+            "223.5.5.5:53 DNS 应经出口"
+        );
+        assert_eq!(
+            decide_packet(ip("8.8.8.8"), Some(443), Some(vnet), &data),
+            PacketDecision::Exit
+        );
+        assert_eq!(
+            decide_packet(ip("1.1.1.1"), Some(443), Some(vnet), &data),
+            PacketDecision::Exit
+        );
+        assert_eq!(
+            decide_packet(ip("192.168.1.1"), Some(80), Some(vnet), &data),
+            PacketDecision::Local
+        );
+        assert_eq!(
+            decide_packet(ip("114.114.114.114"), Some(443), Some(vnet), &data),
+            PacketDecision::Local
+        );
+        // route 模式补集条数对照
+        let rules = input(&["0.0.0.0/0,10.26.0.6"]);
+        let route_cfg = BypassCnConfig {
+            enabled: true,
+            mode: BypassCnMode::Route,
+            ..cfg.clone()
+        };
+        let plan = plan_routes(&rules, &route_cfg, Some(&data), &[]);
+        println!("route 模式 TUN 前缀 {} 条", plan.tun_prefix_count);
     }
 }

@@ -1,3 +1,4 @@
+use crate::bypass_cn::PacketBypass;
 use crate::context::SharedNetworkAddr;
 #[cfg(feature = "quic")]
 use crate::enhanced_tunnel::quic_over::quic_outbound::EnhancedQuicOutbound;
@@ -5,8 +6,8 @@ use crate::ethernet::{
     MacTable, build_arp_reply, is_broadcast_or_multicast, mac_from_ip, parse_arp_ipv4, parse_frame,
     strip_ipv4,
 };
-use crate::nat::SubnetMappingTable;
 use crate::nat::subnet_packet::SubnetPacketMapper;
+use crate::nat::{SubnetExternalRoute, SubnetMappingTable};
 use crate::protocol::transmission::TransmissionBytes;
 use crate::tunnel_core::outbound::HybridOutbound;
 use arc_swap::ArcSwap;
@@ -50,6 +51,9 @@ struct EnhancedOutboundInner {
     #[cfg(feature = "quic")]
     enhanced_quic_outbound: EnhancedQuicOutbound,
     hybrid_outbound: HybridOutbound,
+    external_route: SubnetExternalRoute,
+    /// 绕过大陆 packet 模式（None 时包路径与原版一致）
+    packet_bypass: Option<Arc<PacketBypass>>,
     subnet_mapping: SubnetMappingTable,
     subnet_packet_mapper: SubnetPacketMapper,
     mac_table: MacTable,
@@ -69,6 +73,8 @@ impl EnhancedOutbound {
         network: SharedNetworkAddr,
         #[cfg(feature = "quic")] enhanced_quic_outbound: EnhancedQuicOutbound,
         hybrid_outbound: HybridOutbound,
+        external_route: SubnetExternalRoute,
+        packet_bypass: Option<Arc<PacketBypass>>,
         subnet_mapping: SubnetMappingTable,
         subnet_packet_mapper: SubnetPacketMapper,
         mac_table: MacTable,
@@ -79,6 +85,8 @@ impl EnhancedOutbound {
                 #[cfg(feature = "quic")]
                 enhanced_quic_outbound,
                 hybrid_outbound,
+                external_route,
+                packet_bypass,
                 subnet_mapping,
                 subnet_packet_mapper,
                 mac_table,
@@ -268,6 +276,18 @@ impl EnhancedOutboundInner {
                 .hybrid_outbound
                 .ipv4_broadcast_outbound(net, data)
                 .await;
+        }
+        // 绕过大陆 packet 模式：仅对拟经默认规则（0.0.0.0/0）转发给
+        // 出口节点的包逐包判断；虚拟网段与更具体的 input 规则不介入。
+        // 必须在 QUIC 通道之前判断，否则大陆流量会被 QUIC 通道带去出口。
+        if let Some(packet_bypass) = &self.packet_bypass
+            && !net.network().contains(&dest)
+            && matches!(self.external_route.route_match(&dest), Some((_, 0)))
+            && packet_bypass
+                .handle_local(data.as_ref(), dest, Some(net.network()))
+                .await
+        {
+            return Ok(());
         }
         let packets = if net.network().contains(&dest) {
             if let Some(mapped) = self.subnet_mapping.reverse(src) {

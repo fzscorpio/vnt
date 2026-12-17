@@ -1,9 +1,9 @@
+use crate::bypass_cn::PacketBypass;
 use crate::context::AppState;
 use crate::context::config::DeviceMode;
 use crate::enhanced_tunnel::inbound::EnhancedInbound;
 use crate::enhanced_tunnel::outbound::EnhancedOutbound;
 use crate::ethernet::MacTable;
-#[cfg(feature = "quic")]
 use crate::nat::SubnetExternalRoute;
 use crate::nat::SubnetMappingTable;
 use crate::nat::internal_nat::InternalNatInbound;
@@ -39,8 +39,9 @@ pub(crate) struct TunnelConfig {
 #[derive(Clone)]
 pub(crate) struct TunnelComponents {
     pub hybrid_outbound: HybridOutbound,
-    #[cfg(feature = "quic")]
     pub external_route: SubnetExternalRoute,
+    /// 绕过大陆 packet 模式句柄（未启用/route 模式为 None）
+    pub packet_bypass: Option<std::sync::Arc<PacketBypass>>,
     pub subnet_mapping: SubnetMappingTable,
     pub subnet_packet_mapper: SubnetPacketMapper,
     pub internal_nat_inbound: Option<InternalNatInbound>,
@@ -106,6 +107,8 @@ pub(crate) async fn enhanced_ipv4_tunnel(
             #[cfg(feature = "quic")]
             _outbound,
             components.hybrid_outbound,
+            components.external_route,
+            components.packet_bypass,
             components.subnet_mapping,
             components.subnet_packet_mapper,
             mac_table,

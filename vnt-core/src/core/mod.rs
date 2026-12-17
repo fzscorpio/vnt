@@ -3,8 +3,10 @@ use crate::api::VntApi;
     any(target_os = "android", target_os = "ios", target_os = "tvos"),
     allow(unused_imports)
 )]
-use crate::bypass_cn::{BypassData, has_default_input, load_bypass_data, plan_routes};
-use crate::context::config::{BypassCnConfig, Config, DeviceMode};
+use crate::bypass_cn::{
+    BypassData, PacketBypass, has_default_input, load_bypass_data, plan_routes,
+};
+use crate::context::config::{BypassCnConfig, BypassCnMode, Config, DeviceMode};
 use crate::context::{AppState, NetworkAddr, NetworkRoute, SharedNetworkAddr};
 use crate::crypto::PacketCrypto;
 use crate::enhanced_tunnel::inbound::EnhancedInbound;
@@ -14,9 +16,9 @@ use crate::event_script::EventScript;
 #[cfg(feature = "fec")]
 use crate::fec::{FecDecoder, FecEncoder};
 use crate::log_manager::InstanceLog;
-use crate::nat::internal_nat::InternalNatInbound;
 #[cfg(feature = "quic")]
 use crate::nat::internal_nat::PortMappingManager;
+use crate::nat::internal_nat::{InternalNatInbound, LocalEgressRelay};
 use crate::nat::subnet_packet::SubnetPacketMapper;
 use crate::nat::{
     AllowSubnetExternalRoute, SubnetExternalRoute, SubnetMappingTable, advertised_subnets,
@@ -261,8 +263,36 @@ impl NetworkManager {
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
-        let resolved_interface =
+        let mut resolved_interface =
             crate::utils::socket::resolve_interface(outbound_interface_name.as_deref())?;
+        // 绕过大陆 packet 模式：默认路由整体进 TUN，本地中继与 vnt 自身
+        // 连接都必须绑物理网卡出网防回环。未配置 outbound_interface 时
+        // 在 TUN 路由安装前自动探测物理默认出口，并作为全部对外 socket
+        // 的绑定接口；探测不到直接报错，不静默回环。
+        let packet_bypass_active =
+            bypass_data.is_some() && config.bypass_cn.mode == BypassCnMode::Packet;
+        if packet_bypass_active && resolved_interface.is_none() {
+            match crate::utils::socket::detect_default_interface() {
+                Some(detected) => {
+                    log::info!(
+                        "绕过大陆 packet 模式：自动探测物理出口网卡 {}，对外连接与本地直连中继将绑定该网卡防回环（如不对请用 outbound_interface 指定）",
+                        detected.name
+                    );
+                    resolved_interface = Some(detected);
+                }
+                None => {
+                    bail!(
+                        "绕过大陆 packet 模式需要绑定物理网卡防回环，但自动探测默认出口网卡失败；请在配置中设置 outbound_interface 指定物理网卡名称"
+                    );
+                }
+            }
+        }
+        #[cfg(target_os = "freebsd")]
+        if packet_bypass_active {
+            log::warn!(
+                "绕过大陆 packet 模式：FreeBSD 不支持 socket 绑网卡（SO_BINDTODEVICE 等价物缺失），本地中继与服务端连接可能被默认路由送进 TUN 回环；建议改用 route 模式"
+            );
+        }
         let default_interface = resolved_interface
             .as_ref()
             .map(|interface| interface.socket_interface.clone());
@@ -451,10 +481,31 @@ impl NetworkManager {
             }
         };
 
+        // 绕过大陆 packet 模式：本地直连中继（独立协议栈实例，
+        // socket 绑物理网卡，回包写回 TUN）。route 模式/未启用为 None。
+        let packet_bypass = if packet_bypass_active {
+            let data = bypass_data.clone().expect("packet 模式数据已加载");
+            let relay = LocalEgressRelay::create(
+                &mtu_task_group,
+                mtu,
+                app_state.network.clone(),
+                default_interface.clone(),
+                enhanced_tun_inbound.clone(),
+            )
+            .await
+            .context("创建绕过大陆本地直连中继失败")?;
+            log::info!(
+                "绕过大陆 packet 模式已就绪：默认路由进 TUN，大陆/私有 IP 本地直连，DNS 与非大陆 IP 经出口节点"
+            );
+            Some(Arc::new(PacketBypass::new(data, relay)))
+        } else {
+            None
+        };
+
         let tunnel_components = TunnelComponents {
             hybrid_outbound: hybrid_outbound.clone(),
-            #[cfg(feature = "quic")]
             external_route: subnet_external_route.clone(),
+            packet_bypass,
             subnet_mapping: subnet_mapping.clone(),
             subnet_packet_mapper: subnet_packet_mapper.clone(),
             internal_nat_inbound,
@@ -870,8 +921,10 @@ impl NetworkManager {
     }
 
     /// 把完整入站路由快照转换为系统路由：未启用绕过大陆（或数据未加载）
-    /// 时原样返回；生效时把默认规则展开为非大陆前缀，并排除虚拟网段与
-    /// 服务端 IP，防止 vnt 自身连接被路由进 TUN 回环。
+    /// 时原样返回；route 模式生效时把默认规则展开为非大陆前缀，并排除
+    /// 虚拟网段与服务端 IP，防止 vnt 自身连接被路由进 TUN 回环；
+    /// packet 模式默认规则原样安装（整体进 TUN），分流逐包判断，
+    /// 服务端连接靠物理网卡绑定防回环，不做 IP 排除。
     #[cfg_attr(
         any(target_os = "android", target_os = "ios", target_os = "tvos"),
         allow(dead_code)
@@ -885,6 +938,16 @@ impl NetworkManager {
     ) -> Vec<crate::nat::NetInput> {
         if !bypass_cfg.enabled || self.bypass_data.is_none() {
             return routes;
+        }
+        if bypass_cfg.mode == BypassCnMode::Packet {
+            let plan = plan_routes(&routes, bypass_cfg, self.bypass_data.as_deref(), &[]);
+            for warning in &plan.warnings {
+                log::warn!("{warning}");
+            }
+            if plan.bypass_active {
+                log::info!("绕过大陆 packet 模式：默认路由进 TUN 逐包判断（不装非大陆前缀路由）");
+            }
+            return plan.routes;
         }
         let mut exclusions = Vec::new();
         if let Some(network) = network.filter(|network| network.prefix_len > 0) {
@@ -947,14 +1010,25 @@ fn load_bypass_data_if_needed(config: &Config) -> anyhow::Result<Option<Arc<Bypa
     #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
     {
         // 移动平台系统路由由宿主 VPN 接口决定，核心不安装系统路由，
-        // 本期绕过大陆分流在移动平台不生效。
-        log::warn!("绕过大陆已启用，但移动平台系统路由由宿主 VPN 接口决定，分流不生效");
+        // route 模式无从展开；packet 模式的本地中继 socket 需要
+        // VpnService.protect 才能绕开 TUN，本仓库没有 protect 通道，
+        // 中继流量会再进 TUN 回环。因此两种模式在移动平台都不生效，
+        // 明确警告而不是假装可用。
+        log::warn!(
+            "绕过大陆已启用，但移动平台不支持（route 模式需核心装系统路由；packet 模式本地中继缺少 VpnService.protect 通道会回环），分流不生效"
+        );
         return Ok(None);
     }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
     {
         if !config.device_mode.has_device() {
             log::warn!("绕过大陆已启用，但当前为无虚拟网卡模式，分流不生效");
+            return Ok(None);
+        }
+        if cfg.mode == BypassCnMode::Packet && config.device_mode == DeviceMode::Tap {
+            log::warn!(
+                "绕过大陆 packet 模式仅支持 TUN（三层）模式，当前为 TAP（二层），分流不生效；可改用 route 模式"
+            );
             return Ok(None);
         }
         if !has_default_input(&config.input) {

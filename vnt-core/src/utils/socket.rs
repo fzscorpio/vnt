@@ -62,6 +62,26 @@ pub(crate) fn resolve_interface(name: Option<&str>) -> anyhow::Result<Option<Res
     }))
 }
 
+/// 自动探测当前物理默认出口网卡（绕过大陆 packet 模式防回环用）。
+///
+/// 方法：UDP socket connect 到公网地址（只选路由、不发包）拿到本机
+/// 源 IPv4，再在网卡列表里找持有该地址的接口。必须在 TUN 默认路由
+/// 安装前调用，否则探到的会是 TUN。已有其他 VPN 占用默认路由时
+/// 探到的是那个 VPN 的接口，此时应改用 outbound_interface 显式指定。
+/// 探测不到返回 None，调用方应报错而不是静默回环。
+pub(crate) fn detect_default_interface() -> Option<ResolvedInterface> {
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(("8.8.8.8", 53)).ok()?;
+    let local_ip = match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip,
+        _ => return None,
+    };
+    let interface = getifaddrs::getifaddrs()
+        .ok()?
+        .find(|interface| interface.address.ip_addr() == Some(std::net::IpAddr::V4(local_ip)))?;
+    resolve_interface(Some(&interface.name)).ok().flatten()
+}
+
 pub(crate) trait SocketTrait {
     fn set_ip_unicast_if(&self, _interface: &LocalInterface, _is_ipv6: bool) -> io::Result<()> {
         Ok(())
@@ -436,6 +456,16 @@ mod tests {
     fn invalid_interface_name_is_rejected() {
         let name = "vnt-interface-that-must-not-exist";
         assert!(resolve_interface(Some(name)).is_err());
+    }
+
+    #[test]
+    fn detect_default_interface_never_panics() {
+        // 有默认路由的环境应探到物理网卡；无网环境返回 None 亦可，
+        // 调用方据此报错。只断言不 panic 且结果自洽。
+        if let Some(detected) = detect_default_interface() {
+            assert!(!detected.name.is_empty());
+            println!("detected default interface: {}", detected.name);
+        }
     }
 
     #[test]

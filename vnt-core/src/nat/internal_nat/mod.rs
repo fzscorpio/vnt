@@ -131,6 +131,92 @@ async fn ip_stack_recv_task(
     }
 }
 
+/// 绕过大陆 packet 模式的本地直连中继：独立的用户态协议栈实例，
+/// 与出口侧 InternalNatInbound 共用 tcp/udp/icmp NAT 机制，区别在
+/// 方向——TUN 读入的大陆/私有包喂进本栈，由真实 socket 经物理网卡
+/// 发出（源地址 NAT 为物理地址），回包经会话表翻译后写回 TUN。
+///
+/// 防回环依赖 `interface`：中继 socket 绑定物理接口
+/// （Linux SO_BINDTODEVICE、Windows IP_UNICAST_IF、macOS
+/// IP_BOUND_IF），即使默认路由指向 TUN 也从物理网卡出网。
+/// 调用方必须传入物理接口（配置 outbound_interface 或自动探测），
+/// 传 None 时 socket 走系统路由、会再进 TUN 形成回环。
+#[derive(Clone)]
+pub(crate) struct LocalEgressRelay {
+    ip_stack_send: Arc<IpStackSend>,
+}
+
+impl LocalEgressRelay {
+    pub async fn create(
+        task_group: &TaskGroup,
+        mtu: u16,
+        network: SharedNetworkAddr,
+        interface: Option<LocalInterface>,
+        tun_inbound: crate::tun::enhanced_tun::EnhancedTunInbound,
+    ) -> anyhow::Result<Self> {
+        let ip_stack_config = IpStackConfig::builder().mtu(mtu).build();
+        let (ip_stack, ip_stack_send, ip_stack_recv) = tcp_ip::ip_stack(ip_stack_config)?;
+        #[cfg(not(target_os = "android"))]
+        icmp_nat::start_icmp_nat(
+            task_group,
+            &ip_stack,
+            false,
+            network.clone(),
+            interface.clone(),
+        )
+        .await?;
+        tcp_nat::start_tcp_nat(
+            task_group,
+            &ip_stack,
+            false,
+            network.clone(),
+            interface.clone(),
+        )
+        .await?;
+        udp_nat::start_udp_nat(task_group, &ip_stack, interface).await?;
+        task_group.spawn(async move {
+            if let Err(e) = local_egress_recv_task(ip_stack_recv, network, tun_inbound).await {
+                log::error!("local egress recv task error: {e:?}");
+            }
+        });
+        Ok(Self {
+            ip_stack_send: Arc::new(ip_stack_send),
+        })
+    }
+
+    /// 把一个 IPv4 包交给本地中继（协议栈按 TCP/UDP/ICMP 会话转发）。
+    pub async fn send(&self, data: &[u8]) -> anyhow::Result<()> {
+        if data.is_empty() || data[0] >> 4 != 4 {
+            return Ok(());
+        }
+        self.ip_stack_send.send_ip_packet(data).await?;
+        Ok(())
+    }
+}
+
+/// 本地中继回包写回 TUN：目的应为本机虚拟 IP，由 TunDataInbound
+/// 的目的过滤兜底（非虚拟网段/广播的包会被丢弃）。
+async fn local_egress_recv_task(
+    mut ip_stack_recv: IpStackRecv,
+    network: SharedNetworkAddr,
+    tun_inbound: crate::tun::enhanced_tun::EnhancedTunInbound,
+) -> anyhow::Result<()> {
+    loop {
+        let mut bytes = TransmissionBytes::new_offset_zeroed(HEAD_LENGTH);
+        let len = ip_stack_recv.recv(&mut bytes).await?;
+        bytes.set_len(len)?;
+        let Some(net) = network.get() else {
+            continue;
+        };
+        // TAP 封装的源 MAC 用虚拟网关（无网关时用本机虚拟 IP）；
+        // packet 模式仅 TUN 生效，这里只是兜底。
+        let src_node = net.gateway.unwrap_or(net.ip);
+        if let Err(e) = tun_inbound.inbound(bytes, &net, src_node, false).await {
+            log::warn!("local egress write tun error: {e:?}");
+        }
+    }
+}
+
 #[cfg(feature = "quic")]
 impl InternalNatInbound {
     fn network_contains(&self, ip: &Ipv4Addr) -> bool {
